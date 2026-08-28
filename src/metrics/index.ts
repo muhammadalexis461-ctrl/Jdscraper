@@ -9,8 +9,11 @@ export class MetricsCollector {
   private failed = 0;
   private duplicates = 0;
   private retries = 0;
+  private totalRequests = 0;
+  private totalBandwidthBytes = 0;
   private latencies: number[] = [];
   private httpStatusDistribution: Map<number, number> = new Map();
+  private extractionMethodDistribution: Map<string, number> = new Map();
   private activeWorkers = 0;
   private queueSize = 0;
   private storageSize = 0;
@@ -20,7 +23,12 @@ export class MetricsCollector {
   incrementSuccessful(): void { this.successful++; }
   incrementFailed(): void { this.failed++; }
   incrementDuplicates(): void { this.duplicates++; }
-  incrementRetries(): void { this.retries++; }
+  incrementRetries(n = 1): void { this.retries += n; }
+  incrementRequests(n = 1): void { this.totalRequests += n; }
+  recordBandwidth(bytes: number): void { this.totalBandwidthBytes += bytes; }
+  recordExtractionMethod(method: string): void {
+    this.extractionMethodDistribution.set(method, (this.extractionMethodDistribution.get(method) || 0) + 1);
+  }
   recordLatency(ms: number): void {
     this.latencies.push(ms);
     if (this.latencies.length > 10000) this.latencies.shift();
@@ -40,6 +48,9 @@ export class MetricsCollector {
       ? this.latencies.reduce((a, b) => a + b, 0) / this.latencies.length
       : 0;
 
+    // Rough cost estimate: $0.005 per 1000 requests for proxy/bandwidth
+    const estimatedCostUsd = parseFloat((this.totalRequests * 0.000005 + this.totalBandwidthBytes / 1e9 * 0.09).toFixed(4));
+
     return {
       totalDiscovered: this.discovered,
       totalProcessed: this.processed,
@@ -51,8 +62,12 @@ export class MetricsCollector {
       estimatedPerDay: estimateDailyRate(recordsPerSecond),
       activeWorkers: this.activeWorkers,
       totalRetries: this.retries,
+      totalRequests: this.totalRequests,
+      totalBandwidthBytes: this.totalBandwidthBytes,
+      extractionMethodDistribution: Object.fromEntries(this.extractionMethodDistribution),
       httpStatusDistribution: Object.fromEntries(this.httpStatusDistribution),
       averageLatencyMs: Math.round(avgLatency),
+      estimatedCostUsd,
       queueSize: this.queueSize,
       storageSize: this.storageSize,
       uptimeSeconds,
@@ -73,7 +88,11 @@ Rate:       ${s.recordsPerSecond} records/sec
 Est/day:    ${s.estimatedPerDay.toLocaleString()}
 Workers:    ${s.activeWorkers}
 Retries:    ${s.totalRetries}
+Requests:   ${s.totalRequests.toLocaleString()}
+Bandwidth:  ${(s.totalBandwidthBytes / 1024 / 1024).toFixed(2)} MB
+Methods:    ${JSON.stringify(s.extractionMethodDistribution)}
 AvgLatency: ${s.averageLatencyMs}ms
+EstCost:    $${s.estimatedCostUsd}
 Queue:      ${s.queueSize}
 Storage:    ${s.storageSize}
 Uptime:     ${Math.floor(s.uptimeSeconds / 60)}m ${s.uptimeSeconds % 60}s

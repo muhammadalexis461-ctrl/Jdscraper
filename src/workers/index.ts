@@ -5,7 +5,7 @@ import { StorageManager } from '../storage';
 import { MetricsCollector } from '../metrics';
 import { CheckpointManager } from '../checkpoint';
 import { ProductDiscovery } from '../discovery';
-import { ScrapedRecord } from '../types';
+import { ScrapedRecord, ProductSku } from '../types';
 import { config } from '../config';
 import { logger } from '../logging';
 import { sleep } from '../utils/helpers';
@@ -20,6 +20,7 @@ export class WorkerPool extends EventEmitter {
   private workers: Promise<void>[] = [];
   private isRunning = false;
   private shutdownRequested = false;
+  private seedSkuIds?: string[];
 
   constructor(
     queue: MemoryJobQueue,
@@ -40,13 +41,54 @@ export class WorkerPool extends EventEmitter {
 
   async start(seedSkuIds?: string[]): Promise<void> {
     this.isRunning = true;
+    this.seedSkuIds = seedSkuIds;
     await this.storage.initialize();
+
+    // Attempt to resume from checkpoint
+    const checkpoint = this.checkpoint.load();
+    if (checkpoint && !this.checkpoint.isStale(checkpoint, 24)) {
+      logger.info({ checkpointId: checkpoint.jobId }, 'Resuming from checkpoint');
+      this.metrics.incrementDiscovered(checkpoint.discovered);
+      // Restore queue state
+      const resumed: ProductSku[] = [];
+      if (checkpoint.queuedSkus) {
+        resumed.push(...checkpoint.queuedSkus.map(skuId => ({
+          skuId,
+          sourceUrl: `https://item.jd.com/${skuId}.html`,
+          discoveredAt: checkpoint.timestamp,
+          platform: 'jd' as const,
+        })));
+      }
+      if (checkpoint.inProgressSkus) {
+        resumed.push(...checkpoint.inProgressSkus.map(skuId => ({
+          skuId,
+          sourceUrl: `https://item.jd.com/${skuId}.html`,
+          discoveredAt: checkpoint.timestamp,
+          platform: 'jd' as const,
+        })));
+      }
+      if (checkpoint.failedSkus) {
+        resumed.push(...checkpoint.failedSkus.map(skuId => ({
+          skuId,
+          sourceUrl: `https://item.jd.com/${skuId}.html`,
+          discoveredAt: checkpoint.timestamp,
+          platform: 'jd' as const,
+        })));
+      }
+      if (resumed.length > 0) {
+        this.queue.enqueue(resumed);
+        logger.info({ resumed: resumed.length }, 'Restored jobs from checkpoint');
+      }
+    } else if (checkpoint) {
+      logger.info('Checkpoint is stale, starting fresh');
+    }
 
     if (seedSkuIds && seedSkuIds.length > 0) {
       this.queue.enqueue(seedSkuIds.map(id => ({
         skuId: id,
         sourceUrl: `https://item.jd.com/${id}.html`,
         discoveredAt: new Date().toISOString(),
+        platform: 'jd' as const,
       })));
       this.metrics.incrementDiscovered(seedSkuIds.length);
     }
@@ -55,7 +97,7 @@ export class WorkerPool extends EventEmitter {
 
     const workerCount = config.concurrency;
     this.metrics.setActiveWorkers(workerCount);
-    
+
     for (let i = 0; i < workerCount; i++) {
       this.workers.push(this.runWorker(i));
     }
@@ -80,14 +122,18 @@ export class WorkerPool extends EventEmitter {
       const startTime = Date.now();
 
       try {
-        const record = await this.engine.extract(job.skuId, true);
-        
+        const record = await this.engine.extract(job.skuId, job.platform || 'jd', true);
+
         if (record) {
           await this.storage.store(record);
           this.metrics.incrementSuccessful();
           this.metrics.recordLatency(record.latencyMs);
           this.metrics.recordHttpStatus(record.requestStatus);
           this.metrics.incrementRetries(record.retryCount);
+          this.metrics.recordExtractionMethod(record.extractionMethod);
+          if (record.bytesReceived) {
+            this.metrics.recordBandwidth(record.bytesReceived);
+          }
           this.emit('record', record);
           this.queue.complete(job);
         } else {
@@ -140,6 +186,13 @@ export class WorkerPool extends EventEmitter {
     while (this.isRunning && !this.shutdownRequested) {
       await sleep(config.checkpointInterval * 1000);
       const s = this.metrics.getSnapshot();
+      const stats = this.queue.getStats();
+      const failedJobs = this.queue.getFailedJobs();
+
+      // Get queued and in-progress SKUs for resume
+      const queuedSkus = this.queue['queue'].map((j: Job) => j.skuId);
+      const inProgressSkus = Array.from(this.queue['inProgress']);
+
       this.checkpoint.save({
         jobId: `jd-scraper-${Date.now()}`,
         discovered: s.totalDiscovered,
@@ -148,6 +201,10 @@ export class WorkerPool extends EventEmitter {
         failed: s.totalFailed,
         duplicates: s.totalDuplicates,
         timestamp: new Date().toISOString(),
+        queuedSkus,
+        inProgressSkus,
+        failedSkus: failedJobs,
+        seedSkuIds: this.seedSkuIds,
       });
     }
   }
@@ -156,7 +213,7 @@ export class WorkerPool extends EventEmitter {
     logger.info('Shutdown requested');
     this.shutdownRequested = true;
     this.isRunning = false;
-    
+
     await Promise.race([
       Promise.all(this.workers),
       sleep(30000),
@@ -164,8 +221,9 @@ export class WorkerPool extends EventEmitter {
 
     await this.engine.shutdown();
     await this.storage.flush();
-    
+
     const s = this.metrics.getSnapshot();
+    const failedJobs = this.queue.getFailedJobs();
     this.checkpoint.save({
       jobId: `jd-scraper-final-${Date.now()}`,
       discovered: s.totalDiscovered,
@@ -174,6 +232,10 @@ export class WorkerPool extends EventEmitter {
       failed: s.totalFailed,
       duplicates: s.totalDuplicates,
       timestamp: new Date().toISOString(),
+      queuedSkus: this.queue['queue'].map((j: Job) => j.skuId),
+      inProgressSkus: Array.from(this.queue['inProgress']),
+      failedSkus: failedJobs,
+      seedSkuIds: this.seedSkuIds,
     });
 
     logger.info('Shutdown complete');
