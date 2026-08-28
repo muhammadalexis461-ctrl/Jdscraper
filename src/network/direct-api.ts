@@ -26,13 +26,14 @@ export class DirectApiClient {
     proxyUsed?: string;
     retries: number;
     error?: string;
+    bytesReceived?: number;
   }> {
     const startTime = Date.now();
-    
+
     const result = await withRetry(
       async () => {
         await this.rateLimiter.acquire();
-        
+
         const proxy = this.proxyRotator.getNextProxy();
         const axiosConfig: AxiosRequestConfig = {
           params: {
@@ -43,6 +44,10 @@ export class DirectApiClient {
           headers: {
             Referer: `https://item.jd.com/${skuId}.html`,
           },
+          responseType: 'json',
+          // Allow up to 10MB response
+          maxContentLength: 10 * 1024 * 1024,
+          maxBodyLength: 10 * 1024 * 1024,
         };
 
         if (proxy) {
@@ -57,6 +62,10 @@ export class DirectApiClient {
         const session = this.sessionManager.getSession();
         const response = await session.get('https://item-soa.jd.com/getWareBusiness', axiosConfig);
 
+        const bytesReceived = typeof response.data === 'string'
+          ? response.data.length
+          : JSON.stringify(response.data).length;
+
         if (response.status === 200) {
           if (typeof response.data === 'string' && response.data.includes('系统繁忙')) {
             throw new Error('RATE_LIMIT: System busy (系统繁忙)');
@@ -65,6 +74,7 @@ export class DirectApiClient {
             data: response.data as WareBusinessResponse,
             statusCode: response.status,
             proxyUsed: proxy ? `${proxy.host}:${proxy.port}` : undefined,
+            bytesReceived,
           };
         }
 
@@ -88,7 +98,7 @@ export class DirectApiClient {
     if (!result.success) {
       const category = classifyError(result.error);
       this.rateLimiter.reportError(category === ErrorCategory.RATE_LIMIT);
-      
+
       return {
         success: false,
         latencyMs,
@@ -105,6 +115,7 @@ export class DirectApiClient {
       latencyMs,
       proxyUsed: result.result?.proxyUsed,
       retries: result.retries,
+      bytesReceived: result.result?.bytesReceived,
     };
   }
 }
